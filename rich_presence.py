@@ -61,6 +61,11 @@ except Exception:  # pragma: no cover - зависит от окружения
 
 TRAY_AVAILABLE = pystray is not None and PILImage is not None
 
+try:
+    import winreg
+except ImportError:  # pragma: no cover - не Windows
+    winreg = None  # type: ignore[assignment]
+
 
 # Каталог программы: рядом с .py или рядом с .exe (там хранится config.json).
 if getattr(sys, "frozen", False):
@@ -73,6 +78,58 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ICON_PNG = RESOURCE_DIR / "icon.png"
 ICON_ICO = RESOURCE_DIR / "icon.ico"
 DEV_PORTAL_URL = "https://discord.com/developers/applications"
+
+# Автозапуск Windows: запись в HKCU\...\Run с флагом --autostart.
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "DiscordRichPresence"
+AUTOSTART_FLAG = "--autostart"
+AUTOSTART_SUPPORTED = winreg is not None and sys.platform == "win32"
+
+
+def autostart_command() -> str:
+    """Команда, которая прописывается в автозапуск Windows."""
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}" {AUTOSTART_FLAG}'
+    script = Path(__file__).resolve()
+    python = Path(sys.executable).resolve()
+    pythonw = python.with_name("pythonw.exe")
+    exe = pythonw if pythonw.exists() else python
+    return f'"{exe}" "{script}" {AUTOSTART_FLAG}'
+
+
+def autostart_registered() -> bool:
+    """Есть ли запись автозапуска в реестре текущего пользователя."""
+    if winreg is None or sys.platform != "win32":
+        return False
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_READ
+        ) as key:
+            winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+        return True
+    except OSError:
+        return False
+
+
+def set_autostart(enabled: bool) -> None:
+    """Добавляет или удаляет запись автозапуска. При ошибке реестра бросает OSError."""
+    if winreg is None or sys.platform != "win32":
+        raise OSError("Автозапуск Windows поддерживается только на Windows.")
+    if enabled:
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.SetValueEx(
+                key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, autostart_command()
+            )
+        return
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+    except FileNotFoundError:
+        pass
 
 # Палитра в стиле Discord (тёмная тема).
 C_BG = "#313338"
@@ -204,6 +261,7 @@ DEFAULTS: dict[str, object] = {
     "auto_restore": 1,
     "auto_reconnect": 1,
     "minimize_to_tray": 1,
+    "autostart": 0,
     "saved_start_ts": 0,
     "saved_end_ts": 0,
     "presets": [],
@@ -708,6 +766,7 @@ class RichPresenceApp:
         config_path: Path | None = None,
         *,
         enable_tray: bool = True,
+        start_in_tray: bool = False,
     ) -> None:
         self.root = root
         self.enable_tray = enable_tray
@@ -740,6 +799,16 @@ class RichPresenceApp:
         self.minimize_to_tray_var = tk.BooleanVar(
             master=self.root, value=bool(config_int("minimize_to_tray", 1))
         )
+        # Состояние автозапуска берём из реестра (источник правды), а не только из config.json.
+        autostart_on = autostart_registered()
+        if autostart_on:
+            # Если exe/скрипт перенесли, обновляем путь в записи автозапуска.
+            try:
+                set_autostart(True)
+            except OSError:
+                pass
+        self.autostart_var = tk.BooleanVar(master=self.root, value=autostart_on)
+        self._autostart_updating = False
 
         self.presets: list[dict[str, object]] = normalize_presets(self.config.get("presets"))
         self.active_preset = str(self.config.get("active_preset", ""))
@@ -767,6 +836,7 @@ class RichPresenceApp:
         self._pending_status: dict[str, object] | None = None
         self._active_status: dict[str, object] | None = None
         self._tray_icon = None
+        self._asleep = False
         self._status_text = "Не подключено"
 
         self._build_ui()
@@ -784,7 +854,22 @@ class RichPresenceApp:
 
         self._init_tray()
         self._poll_job = self.root.after(50, self._poll_results)
-        self._auto_restore_job = self.root.after(400, self._run_auto_restore)
+        if start_in_tray:
+            if self._tray_icon is not None:
+                self._enter_autostart_idle()
+            else:
+                # Без трея автозапуск не может «ждать кнопку Включить» — работаем как обычно.
+                try:
+                    self.root.deiconify()
+                except tk.TclError:
+                    pass
+                self.log(
+                    "Автозапуск: системный трей недоступен — запускаюсь в обычном режиме.",
+                    "warn",
+                )
+                self._auto_restore_job = self.root.after(400, self._run_auto_restore)
+        else:
+            self._auto_restore_job = self.root.after(400, self._run_auto_restore)
         self._clock_job = self.root.after(1000, self._tick_clock)
 
     # --- внешний вид ---
@@ -1087,9 +1172,18 @@ class RichPresenceApp:
             variable=self.minimize_to_tray_var,
             style="Card.TCheckbutton",
         )
-        self.tray_check.pack(side="left")
+        self.tray_check.pack(side="left", padx=(0, 18))
         if not TRAY_AVAILABLE:
             self.tray_check.configure(state="disabled")
+        self.autostart_check = ttk.Checkbutton(
+            options_row,
+            text="Автозапуск в Windows",
+            variable=self.autostart_var,
+            style="Card.TCheckbutton",
+        )
+        self.autostart_check.pack(side="left")
+        if not AUTOSTART_SUPPORTED:
+            self.autostart_check.configure(state="disabled")
 
         self._buttons.extend([self.btn_update, self.btn_clear, self.btn_disconnect, self.btn_save])
 
@@ -1858,6 +1952,7 @@ class RichPresenceApp:
         for var in (self.auto_restore_var, self.minimize_to_tray_var):
             var.trace_add("write", self._on_setting_changed)
         self.auto_reconnect_var.trace_add("write", self._on_auto_reconnect_changed)
+        self.autostart_var.trace_add("write", self._on_autostart_changed)
         self.activity_box.bind("<<ComboboxSelected>>", self._on_choice_changed, add="+")
         self.display_box.bind("<<ComboboxSelected>>", self._on_choice_changed, add="+")
         self.timer_box.bind("<<ComboboxSelected>>", self._on_timer_mode_changed, add="+")
@@ -1890,6 +1985,30 @@ class RichPresenceApp:
                 self._schedule_heartbeat(1000)
         else:
             self._cancel_heartbeat()
+
+    def _on_autostart_changed(self, *_args: object) -> None:
+        if self._closing or self._autostart_updating:
+            return
+        want = bool(self.autostart_var.get())
+        try:
+            set_autostart(want)
+        except OSError as exc:
+            self._autostart_updating = True
+            try:
+                self.autostart_var.set(not want)
+            finally:
+                self._autostart_updating = False
+            self.log(f"Не удалось изменить автозапуск Windows: {exc}", "error")
+            return
+        if want:
+            self.log(
+                "Автозапуск включён: при входе в Windows программа стартует свёрнутой в трей "
+                "и ждёт команды «Включить» в меню трея.",
+                "ok",
+            )
+        else:
+            self.log("Автозапуск Windows отключён.", "info")
+        self._schedule_autosave()
 
     def _cancel_autosave(self) -> None:
         if self._autosave_job is not None:
@@ -1951,6 +2070,7 @@ class RichPresenceApp:
         cfg["auto_restore"] = 1 if self.auto_restore_var.get() else 0
         cfg["auto_reconnect"] = 1 if self.auto_reconnect_var.get() else 0
         cfg["minimize_to_tray"] = 1 if self.minimize_to_tray_var.get() else 0
+        cfg["autostart"] = 1 if self.autostart_var.get() else 0
         cfg["saved_start_ts"] = int(self.saved_start_ts)
         cfg["saved_end_ts"] = int(self.saved_end_ts)
         cfg["presets"] = copy.deepcopy(self.presets)
@@ -1992,6 +2112,7 @@ class RichPresenceApp:
     def _on_connect(self) -> None:
         if self.busy:
             return
+        self._wake_from_autostart()
         try:
             client_id = validate_application_id(self._var("application_id").get())
         except ValidationError as exc:
@@ -2005,6 +2126,7 @@ class RichPresenceApp:
     def _on_update(self) -> None:
         if self.busy:
             return
+        self._wake_from_autostart()
         cfg = self._collect_config()
         try:
             client_id, kwargs = build_activity_kwargs(cfg)
@@ -2044,30 +2166,63 @@ class RichPresenceApp:
         self._auto_restore_job = None
         self._auto_restore_if_enabled()
 
-    def _auto_restore_if_enabled(self) -> None:
+    def _submit_saved_status(self, log_message: str) -> bool:
+        """Отправляет сохранённый статус (с учётом таймеров). True — отправка запущена."""
         if self._closing or self.busy:
-            return
-        if not self.auto_restore_var.get():
-            return
+            return False
         cfg = self._collect_config()
-        if not str(cfg.get("application_id", "")).strip():
-            return
         try:
             client_id, kwargs = self._build_kwargs_for_restore(cfg)
         except ValidationError as exc:
             self.log(f"Сохранённый статус не отправлен: {exc}", "warn")
-            return
+            return False
         self.saved_start_ts = int(kwargs.get("start", 0) or 0)
         self.saved_end_ts = int(kwargs.get("end", 0) or 0)
         self._pending_buttons = bool(kwargs.get("buttons"))
         self._pending_status = {"client_id": client_id, "kwargs": kwargs}
+        self._cancel_autosave()
         self._save_current_config()
-        self.log("Автоматически восстанавливаю сохранённый статус…", "info")
+        self._update_preview_timer()
+        self.log(log_message, "info")
         self._submit("update", {"client_id": client_id, "kwargs": kwargs})
+        return True
+
+    def _auto_restore_if_enabled(self) -> None:
+        if self._closing or self.busy or self._asleep:
+            return
+        if not self.auto_restore_var.get():
+            return
+        if not str(self._var("application_id").get()).strip():
+            return
+        self._submit_saved_status("Автоматически восстанавливаю сохранённый статус…")
+
+    def _on_enable_from_tray(self) -> None:
+        """Пункт трея «Включить»: выводит программу из режима ожидания автозапуска."""
+        if self._closing:
+            return
+        self._wake_from_autostart()
+        if self.busy:
+            self.log("Дождитесь завершения текущей операции.", "info")
+            return
+        if not str(self._var("application_id").get()).strip():
+            self.log(
+                "Не указан Application ID — откройте окно, заполните настройки и нажмите "
+                "«Обновить статус».",
+                "warn",
+            )
+            self._set_connected_status("Не подключено", C_DIM)
+            self._show_window()
+            return
+        if not self._submit_saved_status("Включено из трея — отправляю сохранённый статус…"):
+            # Сохранённые данные не прошли проверку — показываем окно, чтобы их исправить.
+            if not self._closing and not self.busy:
+                self._set_connected_status("Ошибка в данных", C_RED)
+                self._show_window()
 
     def _on_clear(self) -> None:
         if self.busy:
             return
+        self._wake_from_autostart()
         try:
             client_id = validate_application_id(self._var("application_id").get())
         except ValidationError as exc:
@@ -2085,6 +2240,7 @@ class RichPresenceApp:
     def _on_disconnect(self) -> None:
         if self.busy:
             return
+        self._wake_from_autostart()
         self._active_status = None
         self._pending_status = None
         self._cancel_heartbeat()
@@ -2285,25 +2441,7 @@ class RichPresenceApp:
                     break
             if image is None:
                 image = PILImage.new("RGBA", (64, 64), (88, 101, 242, 255))
-            menu = pystray.Menu(
-                pystray.MenuItem(
-                    "Открыть окно",
-                    lambda _icon, _item: self._post_ui(self._show_window),
-                    default=True,
-                ),
-                pystray.MenuItem(
-                    "Обновить статус",
-                    lambda _icon, _item: self._post_ui(self._on_update),
-                ),
-                pystray.MenuItem(
-                    "Очистить статус",
-                    lambda _icon, _item: self._post_ui(self._on_clear),
-                ),
-                pystray.Menu.SEPARATOR,
-                pystray.MenuItem(
-                    "Выход", lambda _icon, _item: self._post_ui(self._on_close)
-                ),
-            )
+            menu = self._build_tray_menu()
             icon = pystray.Icon("discord_rich_presence", image, "Rich Presence", menu)
             icon.run_detached()
             self._tray_icon = icon
@@ -2311,6 +2449,74 @@ class RichPresenceApp:
         except Exception as exc:  # noqa: BLE001
             self._tray_icon = None
             self.log(f"Не удалось создать иконку в трее: {exc}", "warn")
+
+    def _build_tray_menu(self):
+        """Меню трея: в режиме ожидания автозапуска первым пунктом идёт «Включить»."""
+        if self._asleep:
+            return pystray.Menu(
+                pystray.MenuItem(
+                    "Включить",
+                    lambda _icon, _item: self._post_ui(self._on_enable_from_tray),
+                    default=True,
+                ),
+                pystray.MenuItem(
+                    "Открыть окно",
+                    lambda _icon, _item: self._post_ui(self._show_window),
+                ),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(
+                    "Выход", lambda _icon, _item: self._post_ui(self._on_close)
+                ),
+            )
+        return pystray.Menu(
+            pystray.MenuItem(
+                "Открыть окно",
+                lambda _icon, _item: self._post_ui(self._show_window),
+                default=True,
+            ),
+            pystray.MenuItem(
+                "Обновить статус",
+                lambda _icon, _item: self._post_ui(self._on_update),
+            ),
+            pystray.MenuItem(
+                "Очистить статус",
+                lambda _icon, _item: self._post_ui(self._on_clear),
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "Выход", lambda _icon, _item: self._post_ui(self._on_close)
+            ),
+        )
+
+    def _refresh_tray_menu(self) -> None:
+        icon = self._tray_icon
+        if icon is None:
+            return
+        try:
+            icon.menu = self._build_tray_menu()
+        except Exception:
+            pass
+
+    def _enter_autostart_idle(self) -> None:
+        """Запуск по автозапуску: окно спрятано, статус не отправляется, ждём «Включить»."""
+        self._asleep = True
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
+        self._refresh_tray_menu()
+        self._set_connected_status("Выключено (автозапуск)", C_DIM)
+        self.log(
+            "Автозапуск: программа свёрнута в трей и пока не отправляет статус. "
+            "Нажмите на иконку в трее и выберите «Включить».",
+            "info",
+        )
+
+    def _wake_from_autostart(self) -> None:
+        if not self._asleep:
+            return
+        self._asleep = False
+        self._refresh_tray_menu()
 
     def _post_ui(self, callback) -> None:
         """Безопасно передаёт действие из потока трея в главный поток Tk."""
@@ -2343,10 +2549,16 @@ class RichPresenceApp:
                 )
             except Exception:
                 pass
-        self.log(
-            "Окно свёрнуто в трей. Статус продолжает работать, автопереподключение активно.",
-            "info",
-        )
+        if self._asleep:
+            self.log(
+                "Окно свёрнуто в трей. Программа ждёт команды «Включить» в меню трея.",
+                "info",
+            )
+        else:
+            self.log(
+                "Окно свёрнуто в трей. Статус продолжает работать, автопереподключение активно.",
+                "info",
+            )
         return True
 
     def _on_hide_to_tray(self) -> None:
@@ -2444,17 +2656,23 @@ class RichPresenceApp:
 
 
 def main() -> None:
+    start_in_tray = AUTOSTART_FLAG in sys.argv[1:]
     root = tk.Tk()
-    app = RichPresenceApp(root)
-    app.log(
-        "Готово. Укажите Application ID и нажмите «Проверить подключение» или сразу «Обновить статус».",
-        "info",
-    )
-    if app._tray_icon is not None:
+    if start_in_tray:
+        # Прячем окно до создания интерфейса, чтобы при автозапуске не мелькало окно.
+        # Если трей окажется недоступен, RichPresenceApp сам покажет окно обратно.
+        root.withdraw()
+    app = RichPresenceApp(root, start_in_tray=start_in_tray)
+    if not app._asleep:
         app.log(
-            "Иконка в трее активна: окно можно закрыть или свернуть — программа продолжит работать.",
+            "Готово. Укажите Application ID и нажмите «Проверить подключение» или сразу «Обновить статус».",
             "info",
         )
+        if app._tray_icon is not None:
+            app.log(
+                "Иконка в трее активна: окно можно закрыть или свернуть — программа продолжит работать.",
+                "info",
+            )
     try:
         root.mainloop()
     finally:
